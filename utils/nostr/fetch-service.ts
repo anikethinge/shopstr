@@ -2496,6 +2496,8 @@ export const fetchCashuWallet = async (
 
       // Remove spent proofs and handle spending history
       const eventsToDelete: string[] = [];
+      const spentProofSecrets = new Set<string>();
+      const spentProofYs = new Set<string>();
 
       for (const mint of cashuMints) {
         try {
@@ -2524,6 +2526,17 @@ export const fetchCashuWallet = async (
                 .filter((state) => state.state === "SPENT")
                 .map((state) => state.Y)
             );
+            for (const y of spentYs) {
+              spentProofYs.add(y);
+            }
+            for (let i = 0; i < mintProofs.length; i++) {
+              if (spentYs.has(Ys[i]!)) {
+                const secret = mintProofs[i]?.secret;
+                if (secret) {
+                  spentProofSecrets.add(secret);
+                }
+              }
+            }
 
             // Remove spent proofs (compare by secret, not reference)
             cashuProofs = cashuProofs.filter((proof) => {
@@ -2601,7 +2614,19 @@ export const fetchCashuWallet = async (
 
         const proofsToAddBack = proofEvents
           .filter((event) => proofIdsToAddBack.includes(event.id))
-          .flatMap((event) => event.proofs);
+          .flatMap((event) => event.proofs)
+          .filter((proof) => {
+            if (proof.secret && spentProofSecrets.has(proof.secret)) {
+              return false;
+            }
+            if (spentProofYs.size > 0 && proof.secret) {
+              const y = hashToCurve(enc.encode(proof.secret)).toHex(true);
+              if (spentProofYs.has(y)) {
+                return false;
+              }
+            }
+            return true;
+          });
 
         cashuProofs = getUniqueProofs([...cashuProofs, ...proofsToAddBack]);
 

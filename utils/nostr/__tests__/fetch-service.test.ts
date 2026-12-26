@@ -7354,6 +7354,226 @@ describe("fetchCashuWallet", () => {
     );
   });
 
+  it("does not resurrect mint-confirmed SPENT proofs from in-direction spending history events", async () => {
+    const loadMint = jest.fn().mockResolvedValue(undefined);
+    const checkProofsStates = jest.fn().mockResolvedValue([
+      { state: "SPENT", Y: "Y-s-spent-in" },
+      { state: "UNSPENT", Y: "Y-s-live-in" },
+    ]);
+
+    jest.doMock("@cashu/cashu-ts", () => ({
+      Mint: jest.fn(),
+      Wallet: jest.fn(() => ({ loadMint, checkProofsStates })),
+      hashToCurve: jest.fn((bytes: Uint8Array) => ({
+        toHex: () => `Y-${Buffer.from(bytes).toString("utf8")}`,
+      })),
+    }));
+    jest.doMock("@/utils/nostr/nostr-helper-functions", () => ({
+      getLocalStorageData: jest.fn(() => ({ tokens: [] })),
+      deleteEvent: jest.fn().mockResolvedValue(undefined),
+      verifyNip05Identifier: jest.fn(),
+      publishWalletEvent: jest.fn().mockResolvedValue(undefined),
+    }));
+    jest.doMock("@/utils/db/db-client", () => ({
+      cacheEventsToDatabase: jest.fn().mockResolvedValue(undefined),
+    }));
+
+    const { fetchCashuWallet } = await import("../fetch-service");
+
+    const userPubkey =
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const mintUrl = "https://in-spent-mint.example";
+    const spentProof = {
+      id: "p-spent-in",
+      secret: "s-spent-in",
+      C: "C-spent-in",
+      amount: 5,
+    };
+    const liveProof = {
+      id: "p-live-in",
+      secret: "s-live-in",
+      C: "C-live-in",
+      amount: 7,
+    };
+
+    const signer = {
+      getPubKey: jest.fn().mockResolvedValue(userPubkey),
+      decrypt: jest
+        .fn()
+        .mockResolvedValueOnce(
+          JSON.stringify({ mint: mintUrl, proofs: [spentProof, liveProof] })
+        )
+        .mockResolvedValueOnce(
+          JSON.stringify([
+            ["direction", "in"],
+            ["e", "in-proof-event-id", "", "created"],
+          ])
+        ),
+    };
+
+    global.fetch = jest
+      .fn()
+      .mockResolvedValue(makeDbPayload([])) as typeof global.fetch;
+
+    const nostr = {
+      fetch: jest
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([
+          makeBaseEvent({
+            id: "in-proof-event-id",
+            kind: 7375,
+            pubkey: userPubkey,
+            content: "enc-in",
+            sig: "sig-in",
+            created_at: 100,
+          }),
+          makeBaseEvent({
+            id: "in-history-event-id",
+            kind: 7376,
+            pubkey: userPubkey,
+            content: "enc-in-history",
+            sig: "sig-in-history",
+            created_at: 100,
+          }),
+        ]),
+    } as any;
+
+    const result = await fetchCashuWallet(
+      nostr,
+      signer as any,
+      ["wss://relay.example"],
+      jest.fn()
+    );
+
+    expect(result.cashuProofs).not.toContainEqual(
+      expect.objectContaining({ secret: "s-spent-in" })
+    );
+    expect(result.cashuProofs).toContainEqual(
+      expect.objectContaining({ secret: "s-live-in" })
+    );
+  });
+
+  it("does not resurrect mint-confirmed SPENT change proofs from out-direction created events", async () => {
+    const loadMint = jest.fn().mockResolvedValue(undefined);
+    const checkProofsStates = jest.fn().mockResolvedValue([
+      { state: "SPENT", Y: "Y-s-out" },
+      { state: "SPENT", Y: "Y-s-change-spent" },
+      { state: "UNSPENT", Y: "Y-s-change-unspent" },
+    ]);
+
+    jest.doMock("@cashu/cashu-ts", () => ({
+      Mint: jest.fn(),
+      Wallet: jest.fn(() => ({ loadMint, checkProofsStates })),
+      hashToCurve: jest.fn((bytes: Uint8Array) => ({
+        toHex: () => `Y-${Buffer.from(bytes).toString("utf8")}`,
+      })),
+    }));
+    jest.doMock("@/utils/nostr/nostr-helper-functions", () => ({
+      getLocalStorageData: jest.fn(() => ({ tokens: [] })),
+      deleteEvent: jest.fn().mockResolvedValue(undefined),
+      verifyNip05Identifier: jest.fn(),
+      publishWalletEvent: jest.fn().mockResolvedValue(undefined),
+    }));
+    jest.doMock("@/utils/db/db-client", () => ({
+      cacheEventsToDatabase: jest.fn().mockResolvedValue(undefined),
+    }));
+
+    const { fetchCashuWallet } = await import("../fetch-service");
+
+    const userPubkey =
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const mintUrl = "https://out-spent-change-mint.example";
+    const outProof = { id: "p-out", secret: "s-out", C: "C-out", amount: 10 };
+    const spentChangeProof = {
+      id: "p-change-spent",
+      secret: "s-change-spent",
+      C: "C-change-spent",
+      amount: 3,
+    };
+    const unspentChangeProof = {
+      id: "p-change-unspent",
+      secret: "s-change-unspent",
+      C: "C-change-unspent",
+      amount: 2,
+    };
+
+    const signer = {
+      getPubKey: jest.fn().mockResolvedValue(userPubkey),
+      decrypt: jest
+        .fn()
+        .mockResolvedValueOnce(
+          JSON.stringify({ mint: mintUrl, proofs: [outProof] })
+        )
+        .mockResolvedValueOnce(
+          JSON.stringify({
+            mint: mintUrl,
+            proofs: [spentChangeProof, unspentChangeProof],
+          })
+        )
+        .mockResolvedValueOnce(
+          JSON.stringify([
+            ["direction", "out"],
+            ["e", "out-proof-event-id", "", "destroyed"],
+            ["e", "change-proof-event-id", "", "created"],
+          ])
+        ),
+    };
+
+    global.fetch = jest
+      .fn()
+      .mockResolvedValue(makeDbPayload([])) as typeof global.fetch;
+
+    const nostr = {
+      fetch: jest
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([
+          makeBaseEvent({
+            id: "out-proof-event-id",
+            kind: 7375,
+            pubkey: userPubkey,
+            content: "enc-out",
+            sig: "sig-out",
+            created_at: 100,
+          }),
+          makeBaseEvent({
+            id: "change-proof-event-id",
+            kind: 7375,
+            pubkey: userPubkey,
+            content: "enc-change",
+            sig: "sig-change",
+            created_at: 100,
+          }),
+          makeBaseEvent({
+            id: "history-event-id",
+            kind: 7376,
+            pubkey: userPubkey,
+            content: "enc-history",
+            sig: "sig-history",
+            created_at: 100,
+          }),
+        ]),
+    } as any;
+
+    const result = await fetchCashuWallet(
+      nostr,
+      signer as any,
+      ["wss://relay.example"],
+      jest.fn()
+    );
+
+    expect(result.cashuProofs).not.toContainEqual(
+      expect.objectContaining({ secret: "s-out" })
+    );
+    expect(result.cashuProofs).not.toContainEqual(
+      expect.objectContaining({ secret: "s-change-spent" })
+    );
+    expect(result.cashuProofs).toContainEqual(
+      expect.objectContaining({ secret: "s-change-unspent" })
+    );
+  });
+
   it("calls deleteEvent with IDs of fully-spent proof events", async () => {
     const loadMint = jest.fn().mockResolvedValue(undefined);
     const checkProofsStates = jest
