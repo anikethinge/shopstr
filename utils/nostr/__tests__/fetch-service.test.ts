@@ -6104,11 +6104,13 @@ describe("fetchEscrowRecords", () => {
       orderId: buyerEscrowRecord.orderId,
       createdAt: buyerEscrowRecord.createdAt,
       content: "enc-db",
+      eventId: "db-escrow",
     });
     expect(restoreEncryptedEscrowRecordLocally).toHaveBeenCalledWith({
       orderId: relayEscrowRecord.orderId,
       createdAt: relayEscrowRecord.createdAt,
       content: "enc-relay",
+      eventId: "relay-escrow",
     });
     expect(restoreEncryptedEscrowRecordLocally).not.toHaveBeenCalledWith(
       expect.objectContaining({ token: expect.any(String) })
@@ -6201,8 +6203,49 @@ describe("fetchEscrowRecords", () => {
       orderId: relayEscrowRecord.orderId,
       createdAt: relayEscrowRecord.createdAt,
       content: "enc-relay",
+      eventId: "relay-after-db-failure",
     });
     consoleErrorSpy.mockRestore();
+  });
+
+  it("applies escrow events in oldest-to-newest replaceable order", async () => {
+    const { fetchEscrowRecords, restoreEncryptedEscrowRecordLocally } =
+      await importFetchEscrowRecords();
+    const newerEvent = makeBaseEvent({
+      id: "escrow-new",
+      kind: 30406,
+      pubkey: userPubkey,
+      content: "enc-new",
+      created_at: 300,
+      sig: "sig-new",
+    });
+    const olderEvent = makeBaseEvent({
+      id: "escrow-old",
+      kind: 30406,
+      pubkey: userPubkey,
+      content: "enc-old",
+      created_at: 100,
+      sig: "sig-old",
+    });
+    const signer = {
+      getPubKey: jest.fn().mockResolvedValue(userPubkey),
+      decrypt: jest.fn().mockResolvedValue(JSON.stringify(relayEscrowRecord)),
+    };
+
+    global.fetch = jest
+      .fn()
+      .mockResolvedValue(
+        makeDbPayload([newerEvent, olderEvent])
+      ) as typeof global.fetch;
+    const nostr = { fetch: jest.fn().mockResolvedValue([]) } as any;
+
+    await fetchEscrowRecords(nostr, signer as any, ["wss://relay.example"]);
+
+    expect(
+      (restoreEncryptedEscrowRecordLocally as jest.Mock).mock.calls.map(
+        (call) => call[0].eventId
+      )
+    ).toEqual(["escrow-old", "escrow-new"]);
   });
 });
 

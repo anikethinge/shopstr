@@ -1,7 +1,17 @@
 import { Proof } from "@cashu/cashu-ts";
 
+import { storage, STORAGE_KEYS } from "@/utils/storage";
+
+const mockGetLocalStorageData = jest.fn(() => ({
+  mints: storage.getJson<string[]>(STORAGE_KEYS.MINTS, []),
+  tokens: storage.getJson<Proof[]>(STORAGE_KEYS.TOKENS, []),
+  history: storage.getJson<any[]>(STORAGE_KEYS.HISTORY, []),
+}));
+
 jest.mock("@/utils/nostr/nostr-helper-functions", () => ({
+  getLocalStorageData: () => mockGetLocalStorageData(),
   publishProofEvent: jest.fn().mockResolvedValue(undefined),
+  publishWalletEvent: jest.fn().mockResolvedValue(undefined),
 }));
 
 const verifyEventMock = jest.fn().mockReturnValue(true);
@@ -32,8 +42,12 @@ jest.mock("@cashu/cashu-ts", () => ({
   })),
 }));
 
-import { publishProofEvent } from "@/utils/nostr/nostr-helper-functions";
-import { storage, STORAGE_KEYS } from "@/utils/storage";
+import {
+  getLocalStorageData,
+  publishProofEvent,
+  publishWalletEvent,
+} from "@/utils/nostr/nostr-helper-functions";
+import { Mint as CashuMint, Wallet as CashuWallet } from "@cashu/cashu-ts";
 import {
   createPartialRedemption,
   combineAndRedeem,
@@ -68,6 +82,7 @@ describe("createPartialRedemption", () => {
       "sig-from-buyer-privkey-for-secret-a",
       "sig-from-buyer-privkey-for-secret-b",
     ]);
+    expect(result.unit).toBe("sat");
     expect(mockLoadMint).toHaveBeenCalledTimes(1);
   });
 });
@@ -178,6 +193,86 @@ describe("combineAndRedeem", () => {
 
     expect(result).toEqual({ success: false, error: "threshold not met" });
   });
+
+  it("reads fresh localStorage state and passes tokenUnit and mint wallet updates", async () => {
+    const existingProof = mkProof("existing-secret", 5);
+    storage.setJson(STORAGE_KEYS.TOKENS, [existingProof]);
+    storage.setJson(STORAGE_KEYS.MINTS, ["https://old-mint.example"]);
+    const freshProof = mkProof("fresh-sat", 15);
+    mockReceive.mockResolvedValue([freshProof]);
+
+    const result = await combineAndRedeem({
+      proofs: [mkProof("locked-secret", 15)],
+      sig1: ["sig-1"],
+      sig2: ["sig-2"],
+      tokenMint: "https://new-mint.example",
+      tokenUnit: "sat",
+      tokenAmount: 15,
+      nostr: {} as any,
+      signer: {} as any,
+      cashuPubkey: "cashu-pub",
+      cashuPrivkey: "cashu-priv",
+      mints: [],
+      tokens: [],
+      history: [],
+    });
+
+    expect(result).toEqual({ success: true });
+    expect(CashuMint).toHaveBeenCalledWith("https://new-mint.example");
+    expect(CashuWallet).toHaveBeenCalledWith(expect.anything(), {
+      unit: "sat",
+    });
+    expect(getLocalStorageData).toBeDefined();
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEYS.TOKENS)!)).toEqual([
+      existingProof,
+      freshProof,
+    ]);
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEYS.MINTS)!)).toEqual([
+      "https://old-mint.example",
+      "https://new-mint.example",
+    ]);
+    expect(publishWalletEvent).toHaveBeenCalled();
+  });
+
+  it("still succeeds when publishWalletEvent or publishProofEvent fails after localStorage persistence", async () => {
+    const consoleWarnSpy = jest
+      .spyOn(console, "warn")
+      .mockImplementation(() => {});
+    const freshProof = mkProof("fresh-sat-relay-fail", 15);
+    mockReceive.mockResolvedValue([freshProof]);
+    (publishWalletEvent as jest.Mock).mockRejectedValueOnce(
+      new Error("wallet publish timeout")
+    );
+    (publishProofEvent as jest.Mock).mockRejectedValueOnce(
+      new Error("proof publish timeout")
+    );
+
+    const result = await combineAndRedeem({
+      proofs: [mkProof("locked-secret-relay-fail", 15)],
+      sig1: ["sig-1"],
+      sig2: ["sig-2"],
+      tokenMint: "https://new-mint.example",
+      tokenUnit: "sat",
+      tokenAmount: 15,
+      nostr: {} as any,
+      signer: {} as any,
+      cashuPubkey: "cashu-pub",
+      cashuPrivkey: "cashu-priv",
+    });
+
+    expect(result).toEqual({ success: true });
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEYS.TOKENS)!)).toEqual([
+      freshProof,
+    ]);
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEYS.MINTS)!)).toEqual([
+      "https://new-mint.example",
+    ]);
+    expect(
+      JSON.parse(localStorage.getItem(STORAGE_KEYS.HISTORY)!)
+    ).toHaveLength(1);
+    expect(consoleWarnSpy).toHaveBeenCalledTimes(2);
+    consoleWarnSpy.mockRestore();
+  });
 });
 
 describe("findIncomingEscrowPayload", () => {
@@ -270,5 +365,59 @@ describe("findIncomingEscrowPayload", () => {
     );
 
     expect(result).toBeNull();
+  });
+
+  it("falls back to cached DB gift wraps when relay fetch throws and applies predicate", async () => {
+    const consoleWarnSpy = jest
+      .spyOn(console, "warn")
+      .mockImplementation(() => {});
+    const { rumor, seal, wrap } = buildWrappedEscrowPayload("buyer-pubkey");
+    const noTokenPayload = {
+      type: "escrow-dispute",
+      orderId: "order-1",
+      reason: "no token copy",
+    };
+    const noTokenRumor = { ...rumor, content: JSON.stringify(noTokenPayload) };
+    const noTokenSeal = { ...seal, content: "enc-no-token" };
+    const noTokenWrap = {
+      ...wrap,
+      id: "no-token-wrap",
+      created_at: 200,
+      content: "enc-no-token-seal",
+    };
+
+    const nostr = {
+      fetch: jest.fn().mockRejectedValue(new Error("relay timeout")),
+    };
+    const signer = {
+      sign: jest.fn().mockResolvedValue({ id: "signed-http" }),
+      decrypt: jest.fn(async (_pk: string, content: string) => {
+        if (content === "enc-no-token-seal") return JSON.stringify(noTokenSeal);
+        if (content === "enc-no-token") return JSON.stringify(noTokenRumor);
+        if (content === "encrypted-seal") return JSON.stringify(seal);
+        return JSON.stringify(rumor);
+      }),
+    };
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: jest.fn().mockResolvedValue([noTokenWrap, wrap]),
+    }) as jest.Mock;
+
+    const result = await findIncomingEscrowPayload<any>(
+      nostr as any,
+      signer as any,
+      "recipient-pubkey",
+      "order-1",
+      "escrow-dispute",
+      {
+        expectedSenderPubkeys: ["buyer-pubkey"],
+        predicate: (payload) => Boolean(payload.token),
+      }
+    );
+
+    expect(result).toEqual(
+      expect.objectContaining({ orderId: "order-1", token: "cashuAtoken" })
+    );
+    consoleWarnSpy.mockRestore();
   });
 });

@@ -6,7 +6,11 @@ import {
   signP2PKProof,
 } from "@cashu/cashu-ts";
 import { verifyEvent } from "nostr-tools";
-import { publishProofEvent } from "@/utils/nostr/nostr-helper-functions";
+import {
+  getLocalStorageData,
+  publishProofEvent,
+  publishWalletEvent,
+} from "@/utils/nostr/nostr-helper-functions";
 import { NostrEvent, NostrManager } from "@/utils/nostr/nostr-manager";
 import type { NostrSigner } from "@/utils/nostr/signers/nostr-signer";
 import {
@@ -52,9 +56,11 @@ export type EscrowPayload =
   | EscrowArbiterSigPayload
   | EscrowDisputePayload;
 
-type FindIncomingEscrowPayloadOptions = {
-  expectedSenderPubkeys?: string[];
-};
+type FindIncomingEscrowPayloadOptions<T extends EscrowPayload = EscrowPayload> =
+  {
+    expectedSenderPubkeys?: string[];
+    predicate?: (payload: T) => boolean;
+  };
 
 // Decodes a Cashu token and signs each proof's P2PK secret with privkey,
 // producing exactly one signature per proof toward the 2-of-3 threshold.
@@ -64,7 +70,7 @@ type FindIncomingEscrowPayloadOptions = {
 export async function createPartialRedemption(
   token: string,
   privkey: string
-): Promise<{ proofs: Proof[]; partialSigs: string[] }> {
+): Promise<{ proofs: Proof[]; partialSigs: string[]; unit: string }> {
   const tokenMetadata = getTokenMetadata(token);
   const wallet = new CashuWallet(new CashuMint(tokenMetadata.mint), {
     unit: tokenMetadata.unit,
@@ -87,7 +93,7 @@ export async function createPartialRedemption(
     partialSigs.push(signatures[signatures.length - 1]!);
   }
 
-  return { proofs, partialSigs };
+  return { proofs, partialSigs, unit: tokenMetadata.unit };
 }
 
 // Combines two independently-produced signature sets (e.g. buyer + seller,
@@ -103,24 +109,27 @@ export async function combineAndRedeem(params: {
   sig1: string[];
   sig2: string[];
   tokenMint: string;
+  tokenUnit?: string;
   tokenAmount: number;
   nostr: NostrManager;
   signer: NostrSigner;
-  mints: string[];
-  tokens: Proof[];
-  history: any[];
+  cashuPubkey?: string;
+  cashuPrivkey?: string;
+  mints?: string[];
+  tokens?: Proof[];
+  history?: any[];
 }): Promise<{ success: boolean; error?: string }> {
   const {
     proofs,
     sig1,
     sig2,
     tokenMint,
+    tokenUnit,
     tokenAmount,
     nostr,
     signer,
-    mints,
-    tokens,
-    history,
+    cashuPubkey,
+    cashuPrivkey,
   } = params;
 
   if (proofs.length !== sig1.length || proofs.length !== sig2.length) {
@@ -133,7 +142,10 @@ export async function combineAndRedeem(params: {
       witness: JSON.stringify({ signatures: [sig1[i], sig2[i]] }),
     }));
 
-    const wallet = new CashuWallet(new CashuMint(tokenMint));
+    const wallet = new CashuWallet(
+      new CashuMint(tokenMint),
+      tokenUnit ? { unit: tokenUnit } : undefined
+    );
     await wallet.loadMint();
     // No privkey argument: cashu-ts only re-signs when a privkey is passed,
     // so this forwards proofsWithWitness (2-of-3 witness intact) straight
@@ -141,30 +153,66 @@ export async function combineAndRedeem(params: {
     // validates the threshold.
     const freshProofs = await wallet.receive(proofsWithWitness);
 
+    const {
+      mints: freshMints,
+      tokens: freshTokens,
+      history: freshHistory,
+    } = getLocalStorageData();
+    const recordedAmount =
+      freshProofs.reduce(
+        (total, proof) => total + Number(proof.amount ?? 0),
+        0
+      ) || tokenAmount;
+
     const uniqueProofs = freshProofs.filter(
-      (proof: Proof) => !tokens.some((t: Proof) => t.C === proof.C)
+      (proof: Proof) => !freshTokens.some((t: Proof) => t.C === proof.C)
     );
-    storage.setJson(STORAGE_KEYS.TOKENS, [...tokens, ...uniqueProofs]);
-    if (!mints.includes(tokenMint)) {
-      storage.setJson(STORAGE_KEYS.MINTS, [...mints, tokenMint]);
+    storage.setJson(STORAGE_KEYS.TOKENS, [...freshTokens, ...uniqueProofs]);
+    let updatedMints: string[] | null = null;
+    if (!freshMints.includes(tokenMint)) {
+      updatedMints = [...freshMints, tokenMint];
+      storage.setJson(STORAGE_KEYS.MINTS, updatedMints);
     }
     storage.setJson(STORAGE_KEYS.HISTORY, [
       {
         type: TRANSACTION_TYPES.RECEIVE,
-        amount: tokenAmount,
+        amount: recordedAmount,
         date: Math.floor(Date.now() / 1000),
       },
-      ...history,
+      ...freshHistory,
     ]);
 
-    await publishProofEvent(
-      nostr,
-      signer,
-      tokenMint,
-      freshProofs,
-      "in",
-      tokenAmount.toString()
-    );
+    if (updatedMints && cashuPrivkey) {
+      try {
+        await publishWalletEvent(
+          nostr,
+          signer,
+          { cashuPubkey, cashuPrivkey },
+          { mints: updatedMints }
+        );
+      } catch (walletPublishError) {
+        console.warn(
+          "[dispute-redemption] wallet event publish failed; mint saved locally:",
+          walletPublishError
+        );
+      }
+    }
+
+    try {
+      await publishProofEvent(
+        nostr,
+        signer,
+        tokenMint,
+        freshProofs,
+        "in",
+        recordedAmount.toString()
+      );
+    } catch (proofPublishError) {
+      console.warn(
+        "[dispute-redemption] proof event publish failed; swapped proofs are safe in localStorage:",
+        proofPublishError
+      );
+    }
 
     return { success: true };
   } catch (error) {
@@ -186,20 +234,27 @@ export async function findIncomingEscrowPayload<T extends EscrowPayload>(
   userPubkey: string,
   orderId: string,
   type: T["type"],
-  options: FindIncomingEscrowPayloadOptions = {}
+  options: FindIncomingEscrowPayloadOptions<T> = {}
 ): Promise<T | null> {
-  const relayEvents = await nostr.fetch([
-    { kinds: [1059], "#p": [userPubkey] },
-  ]);
-  const relayPayload = await findEscrowPayloadInEvents(
-    relayEvents,
-    signer,
-    userPubkey,
-    orderId,
-    type,
-    options
-  );
-  if (relayPayload) return relayPayload;
+  try {
+    const relayEvents = await nostr.fetch([
+      { kinds: [1059], "#p": [userPubkey] },
+    ]);
+    const relayPayload = await findEscrowPayloadInEvents(
+      relayEvents,
+      signer,
+      userPubkey,
+      orderId,
+      type,
+      options
+    );
+    if (relayPayload) return relayPayload;
+  } catch (error) {
+    console.warn(
+      "Relay fetch failed during escrow payload lookup, falling back to cached gift wraps:",
+      error
+    );
+  }
 
   const cachedEvents = await fetchCachedGiftWrapEvents(userPubkey, signer);
   return findEscrowPayloadInEvents(
@@ -249,7 +304,7 @@ async function findEscrowPayloadInEvents<T extends EscrowPayload>(
   userPubkey: string,
   orderId: string,
   type: T["type"],
-  options: FindIncomingEscrowPayloadOptions
+  options: FindIncomingEscrowPayloadOptions<T>
 ): Promise<T | null> {
   const expectedSenderPubkeys = new Set(
     (options.expectedSenderPubkeys ?? []).filter(Boolean)
@@ -287,7 +342,11 @@ async function findEscrowPayloadInEvents<T extends EscrowPayload>(
       if (rumor.pubkey !== sealEvent.pubkey) continue;
 
       const payload = JSON.parse(rumor.content);
-      if (payload?.type === type && payload?.orderId === orderId) {
+      if (
+        payload?.type === type &&
+        payload?.orderId === orderId &&
+        (!options.predicate || options.predicate(payload as T))
+      ) {
         return payload as T;
       }
     } catch {

@@ -133,6 +133,7 @@ export default function ClaimButton({
   const [isAwaitingBuyerConfirm, setIsAwaitingBuyerConfirm] = useState(false);
   const [requestSentAt, setRequestSentAt] = useState<number | null>(null);
   const [isDisputeInProgress, setIsDisputeInProgress] = useState(false);
+  const [buyerConfirmedReceipt, setBuyerConfirmedReceipt] = useState(false);
   const [arbiterResolutionAvailable, setArbiterResolutionAvailable] =
     useState(false);
   const [escrowActionError, setEscrowActionError] = useState<string | null>(
@@ -172,7 +173,12 @@ export default function ClaimButton({
   // authorized refund signer. refundKeys are stored as "02"+x-only (66 chars)
   // by cashu-ts; cashuPubkey from context is x-only (64 chars).
   const isRefundEligible = useMemo(() => {
-    if (!p2pk || !p2pk.expired || !cashuPubkey) return false;
+    if (!p2pk || !cashuPubkey) return false;
+    const isExpired = Boolean(
+      p2pk.expired ||
+      (p2pk.locktime && Math.floor(Date.now() / 1000) >= p2pk.locktime)
+    );
+    if (!isExpired) return false;
     return p2pk.refundKeys.some((k) => pubkeysEqual(k, cashuPubkey));
   }, [p2pk, cashuPubkey]);
 
@@ -339,7 +345,6 @@ export default function ClaimButton({
       if (!isActive) return;
       if (disputePayload) {
         markDisputeOpen();
-        return;
       }
 
       const arbiterPubkey =
@@ -361,6 +366,13 @@ export default function ClaimButton({
         parsedDispute?.arbiterPubkey === userPubkey;
       if (isParticipant && parsedDispute?.status === "open") {
         markDisputeOpen();
+      } else if (
+        isParticipant &&
+        (parsedDispute?.status === "resolved:buyer" ||
+          parsedDispute?.status === "resolved:seller")
+      ) {
+        setDisputeStatus(parsedDispute.status as P2pkEscrowDisputeStatus);
+        setIsDisputeInProgress(false);
       }
     };
 
@@ -435,6 +447,28 @@ export default function ClaimButton({
       isActive = false;
     };
   }, [token]);
+
+  useEffect(() => {
+    if (!isMultisigEscrow || proofs.length === 0 || !wallet) return;
+    let isActive = true;
+
+    wallet
+      .checkProofsStates(proofs)
+      .then((proofsStates) => {
+        if (!isActive || !proofsStates) return;
+        const hasSpent = proofsStates.some((state) => state.state === "SPENT");
+        if (hasSpent) {
+          setIsRedeemed(true);
+        }
+      })
+      .catch((error) => {
+        console.error("Error checking escrow proof states:", error);
+      });
+
+    return () => {
+      isActive = false;
+    };
+  }, [isMultisigEscrow, proofs, wallet]);
 
   const checkProofsSpent = async () => {
     try {
@@ -1005,6 +1039,7 @@ export default function ClaimButton({
       };
       await sendEscrowDm(sellerPubkey, payload);
       setIsAwaitingBuyerConfirm(false);
+      setBuyerConfirmedReceipt(true);
     } catch (error) {
       setEscrowActionError(
         error instanceof Error ? error.message : String(error)
@@ -1036,22 +1071,29 @@ export default function ClaimButton({
         setIsRedeeming(false);
         return;
       }
-      const { proofs: sellerProofs, partialSigs: sellerOwnSigs } =
-        await createPartialRedemption(token, cashuPrivkey);
+      const {
+        proofs: sellerProofs,
+        partialSigs: sellerOwnSigs,
+        unit: tokenUnit,
+      } = await createPartialRedemption(token, cashuPrivkey);
       const result = await combineAndRedeem({
         proofs: sellerProofs,
         sig1: buyerSigPayload.buyerSigs,
         sig2: sellerOwnSigs,
         tokenMint,
+        ...(tokenUnit ? { tokenUnit } : {}),
         tokenAmount,
         nostr: nostr!,
         signer: signer!,
+        cashuPubkey,
+        cashuPrivkey,
         mints,
         tokens,
         history,
       });
       if (result.success) {
         setIsReceived(true);
+        setIsRedeemed(true);
         storage.removeItem(paymentRequestSentAtKey(orderId));
         setIsAwaitingBuyerConfirm(false);
       } else {
@@ -1246,16 +1288,22 @@ export default function ClaimButton({
         setIsRedeeming(false);
         return;
       }
-      const { proofs: ownProofs, partialSigs: ownSigs } =
-        await createPartialRedemption(token, cashuPrivkey);
+      const {
+        proofs: ownProofs,
+        partialSigs: ownSigs,
+        unit: tokenUnit,
+      } = await createPartialRedemption(token, cashuPrivkey);
       const result = await combineAndRedeem({
         proofs: ownProofs,
         sig1: arbiterSigPayload.arbiterSigs,
         sig2: ownSigs,
         tokenMint,
+        ...(tokenUnit ? { tokenUnit } : {}),
         tokenAmount,
         nostr: nostr!,
         signer: signer!,
+        cashuPubkey,
+        cashuPrivkey,
         mints,
         tokens,
         history,
@@ -1264,6 +1312,11 @@ export default function ClaimButton({
         setDisputeStatus(isBuyerView ? "resolved:buyer" : "resolved:seller");
         setIsDisputeInProgress(false);
         setIsReceived(true);
+        if (isBuyerView) {
+          setIsRefunded(true);
+        } else {
+          setIsRedeemed(true);
+        }
       } else {
         setEscrowActionError(result.error ?? "Redemption failed.");
       }
@@ -1349,9 +1402,23 @@ export default function ClaimButton({
       )}
       {isMultisigEscrow && (
         <div className="mt-2 flex flex-col gap-2">
-          {arbiterResolutionAvailable &&
-          disputeStatus === "resolved:buyer" &&
-          isBuyerView ? (
+          {isRefunded ? (
+            <Button
+              className="min-w-fit cursor-not-allowed bg-gray-400 text-gray-600 opacity-60"
+              isDisabled
+            >
+              Refunded: {formattedTokenAmount}
+            </Button>
+          ) : isRedeemed ? (
+            <Button
+              className="min-w-fit cursor-not-allowed bg-gray-400 text-gray-600 opacity-60"
+              isDisabled
+            >
+              Claimed: {formattedTokenAmount}
+            </Button>
+          ) : arbiterResolutionAvailable &&
+            disputeStatus === "resolved:buyer" &&
+            isBuyerView ? (
             <Button
               className={SHOPSTRBUTTONCLASSNAMES + " min-w-fit"}
               onClick={handleArbiterRedeem}
@@ -1368,6 +1435,16 @@ export default function ClaimButton({
               isDisabled={isRedeeming}
             >
               {isRedeeming ? <Spinner size="sm" /> : <>Claim Payment</>}
+            </Button>
+          ) : disputeStatus === "resolved:buyer" ||
+            disputeStatus === "resolved:seller" ? (
+            <Button
+              className="min-w-fit cursor-not-allowed bg-gray-400 text-gray-600 opacity-60"
+              isDisabled
+            >
+              {disputeStatus === "resolved:buyer"
+                ? "Resolved (Refunded to Buyer)"
+                : "Resolved (Released to Seller)"}
             </Button>
           ) : isDisputeInProgress ? (
             <Button
@@ -1427,20 +1504,42 @@ export default function ClaimButton({
               </div>
             )
           ) : isBuyerView && disputeStatus === "none" ? (
-            <div className="flex flex-wrap gap-2">
+            buyerConfirmedReceipt ? (
               <Button
-                className={SHOPSTRBUTTONCLASSNAMES + " min-w-fit"}
-                onClick={handleBuyerConfirmReceipt}
+                className="min-w-fit cursor-not-allowed bg-gray-400 text-gray-600 opacity-60"
+                isDisabled
               >
-                Confirm Receipt
+                Confirmation Sent
               </Button>
-              <Button
-                className={SHOPSTRBUTTONCLASSNAMES + " min-w-fit"}
-                onClick={() => handleOpenDispute("Buyer-initiated dispute")}
-              >
-                Open Dispute
-              </Button>
-            </div>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  className={SHOPSTRBUTTONCLASSNAMES + " min-w-fit"}
+                  onClick={handleBuyerConfirmReceipt}
+                >
+                  Confirm Receipt
+                </Button>
+                <Button
+                  className={SHOPSTRBUTTONCLASSNAMES + " min-w-fit"}
+                  onClick={() => handleOpenDispute("Buyer-initiated dispute")}
+                >
+                  Open Dispute
+                </Button>
+              </div>
+            )
+          ) : null}
+          {isRefundEligible && isBuyerView && !isRedeemed && !isRefunded ? (
+            <Button
+              className={SHOPSTRBUTTONCLASSNAMES + " min-w-fit"}
+              onClick={handleRefundClick}
+              isDisabled={isRedeeming}
+            >
+              {isRedeeming ? (
+                <Spinner size="sm" />
+              ) : (
+                <>Refund: {formattedTokenAmount}</>
+              )}
+            </Button>
           ) : null}
         </div>
       )}

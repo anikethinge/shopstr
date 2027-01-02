@@ -2108,3 +2108,143 @@ describe("ClaimButton — redeem melt failure recovery", () => {
     ).toEqual([]);
   });
 });
+
+describe("ClaimButton — multisig refund, spent check, and resolution updates", () => {
+  beforeEach(() => {
+    mockGetDecodedToken.mockReturnValue({
+      mint: "https://testmint.com",
+      proofs: [mockP2PKProof],
+    });
+    MockCashuWallet.mockImplementation(() => makeMockWallet());
+  });
+
+  test("renders Refund button for expired multisig escrow even while disputed and updates to Refunded on claim", async () => {
+    mockParseP2PKProofSet.mockReturnValue({
+      p2pk: {
+        ...mockBuyerMultisigP2PK,
+        expired: true,
+        locktime: Math.floor(Date.now() / 1000) - 60,
+        refundKeys: [CASHU_PUBKEY],
+      },
+    });
+    mockFindIncomingEscrowPayload.mockResolvedValue({
+      type: "escrow-dispute",
+      orderId: hashEscrowToken("cashuAtoken"),
+      reason: "stalled dispute",
+    });
+
+    renderClaimButton("cashuAtoken", {
+      orderId: "order-expired-disputed",
+      buyerPubkey: "buyer-nostr-pubkey",
+      sellerPubkey: "seller-nostr-pubkey",
+    });
+
+    const refundBtn = await screen.findByRole("button", { name: /^Refund:/i });
+    fireEvent.click(refundBtn);
+
+    expect(
+      await screen.findByRole("button", { name: /^Refunded:/i })
+    ).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: /^Refund:/i })
+    ).not.toBeInTheDocument();
+  });
+
+  test("renders disabled Claimed badge when multisig proofs are already spent on mount", async () => {
+    mockParseP2PKProofSet.mockReturnValue({ p2pk: mockBuyerMultisigP2PK });
+    MockCashuWallet.mockImplementation(() =>
+      makeMockWallet({
+        checkProofsStates: jest
+          .fn()
+          .mockResolvedValue([{ state: "SPENT", Y: "Y1" }]),
+      })
+    );
+
+    renderClaimButton("cashuAtoken", {
+      orderId: "order-spent-multisig",
+      buyerPubkey: "buyer-nostr-pubkey",
+      sellerPubkey: "seller-nostr-pubkey",
+    });
+
+    expect(
+      await screen.findByRole("button", { name: /^Claimed:/i })
+    ).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: /Confirm Receipt/i })
+    ).not.toBeInTheDocument();
+  });
+
+  test("disables Confirm Receipt and Open Dispute after buyer sends confirmation signature", async () => {
+    mockParseP2PKProofSet.mockReturnValue({ p2pk: mockBuyerMultisigP2PK });
+    mockCreatePartialRedemption.mockResolvedValue({
+      proofs: [mockP2PKProof],
+      partialSigs: ["buyer-sig"],
+      unit: "sat",
+    });
+
+    renderClaimButton("cashuAtoken", {
+      orderId: "order-confirm",
+      buyerPubkey: "buyer-nostr-pubkey",
+      sellerPubkey: "seller-nostr-pubkey",
+    });
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Confirm Receipt/i })
+    );
+
+    expect(
+      await screen.findByRole("button", { name: /Confirmation Sent/i })
+    ).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: /Open Dispute/i })
+    ).not.toBeInTheDocument();
+  });
+
+  test("updates disputed escrow UI to resolved status when fetchDisputeEvent reports a ruling despite an existing dispute DM", async () => {
+    const originalArbiterPubkey = process.env.NEXT_PUBLIC_ARBITER_NOSTR_PUBKEY;
+    process.env.NEXT_PUBLIC_ARBITER_NOSTR_PUBKEY = "arbiter-nostr-pubkey";
+    mockParseP2PKProofSet.mockReturnValue({ p2pk: mockBuyerMultisigP2PK });
+    mockFindIncomingEscrowPayload.mockImplementation(
+      async (
+        _nostr: unknown,
+        _signer: unknown,
+        _userPubkey: string,
+        _orderId: string,
+        type: string
+      ) =>
+        type === "escrow-dispute"
+          ? {
+              type: "escrow-dispute",
+              orderId: hashEscrowToken("cashuAtoken"),
+              reason: "buyer disputed",
+            }
+          : null
+    );
+    mockFetchDisputeEvent.mockResolvedValue({ id: "dispute-ruling-event" });
+    mockParseDisputeEvent.mockReturnValue({
+      orderId: hashEscrowToken("cashuAtoken"),
+      reason: "resolved",
+      buyerPubkey: "user-pubkey",
+      sellerPubkey: "seller-nostr-pubkey",
+      arbiterPubkey: "arbiter-nostr-pubkey",
+      status: "resolved:seller",
+      createdAt: 500,
+    });
+
+    try {
+      renderClaimButton("cashuAtoken", {
+        orderId: "order-resolved-losing-buyer",
+        buyerPubkey: "user-pubkey",
+        sellerPubkey: "seller-nostr-pubkey",
+      });
+
+      expect(
+        await screen.findByRole("button", {
+          name: /Resolved \(Released to Seller\)/i,
+        })
+      ).toBeDisabled();
+    } finally {
+      process.env.NEXT_PUBLIC_ARBITER_NOSTR_PUBKEY = originalArbiterPubkey;
+    }
+  });
+});

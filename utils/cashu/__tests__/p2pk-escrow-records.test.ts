@@ -298,5 +298,50 @@ describe("p2pk-escrow-records", () => {
       expect(stored?.disputeStatus).toBe("none");
       expect(stored?.arbiterPubkey).toBeUndefined();
     });
+
+    it("enforces monotonic (createdAt, eventId) ordering when restoring encrypted records", async () => {
+      const signer = {
+        getPubKey: jest.fn().mockResolvedValue("buyer-pubkey"),
+        encrypt: jest.fn(async (_pk: string, content: string) => content),
+        decrypt: jest.fn(async (_pk: string, content: string) => content),
+      } as any;
+
+      restoreEncryptedEscrowRecordLocally({
+        orderId: "order-1",
+        createdAt: 200,
+        eventId: "aaa",
+        content: JSON.stringify({ ...legacyRecord, disputeStatus: "open" }),
+      });
+
+      // Older createdAt must be ignored
+      restoreEncryptedEscrowRecordLocally({
+        orderId: "order-1",
+        createdAt: 150,
+        eventId: "000",
+        content: JSON.stringify({ ...legacyRecord, disputeStatus: "none" }),
+      });
+
+      // Equal createdAt with higher eventId must be ignored
+      restoreEncryptedEscrowRecordLocally({
+        orderId: "order-1",
+        createdAt: 200,
+        eventId: "zzz",
+        content: JSON.stringify({ ...legacyRecord, disputeStatus: "none" }),
+      });
+
+      let [stored] = await getStoredBuyerP2pkEscrowRecords(signer);
+      expect(stored?.disputeStatus).toBe("open");
+
+      // Update advances createdAt and skips redundant commitment registration
+      await escrowRecords.updateDisputeStatusWithSigner(
+        "order-1",
+        "resolved:buyer",
+        signer
+      );
+      [stored] = await getStoredBuyerP2pkEscrowRecords(signer);
+      expect(stored?.disputeStatus).toBe("resolved:buyer");
+      expect(stored?.createdAt).toBeGreaterThan(200);
+      expect(createNip98AuthorizationHeader).not.toHaveBeenCalled();
+    });
   });
 });

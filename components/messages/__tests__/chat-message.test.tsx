@@ -36,8 +36,22 @@ const mockGetTokenMetadata = getTokenMetadata as jest.Mock;
 // Render ClaimButton as a <span> to prevent invalid nesting inside <p>
 jest.mock("../../utility-components/claim-button", () => ({
   __esModule: true,
-  default: ({ token }: { token: string }) => (
-    <span data-testid="claim-button">{token}</span>
+  default: ({
+    token,
+    buyerPubkey,
+    sellerPubkey,
+  }: {
+    token: string;
+    buyerPubkey?: string;
+    sellerPubkey?: string;
+  }) => (
+    <span
+      data-testid="claim-button"
+      data-buyer={buyerPubkey}
+      data-seller={sellerPubkey}
+    >
+      {token}
+    </span>
   ),
 }));
 
@@ -219,6 +233,21 @@ describe("ChatMessage", () => {
       expect(mockGetDecodedToken).not.toHaveBeenCalled();
       expect(screen.getByTestId("claim-button")).toHaveTextContent(token);
       expect(screen.getByText("Here is your token:")).toBeInTheDocument();
+    });
+
+    test("passes resolved b-tag buyerPubkey instead of ephemeral messageEvent.pubkey to ClaimButton", () => {
+      const token =
+        "cashuAeyJUb2tlbiI6W3sicHJvb2ZzIjpbXSwibWludCI6Imh0dHBzOi8vODg4OC5nb";
+      renderComponent({
+        messageEvent: {
+          pubkey: "ephemeral-seal-pubkey",
+          tags: [["b", "real-buyer-pubkey"]],
+          content: `Payment: ${token}`,
+        },
+      });
+      const btn = screen.getByTestId("claim-button");
+      expect(btn).toHaveAttribute("data-buyer", "real-buyer-pubkey");
+      expect(btn).toHaveAttribute("data-seller", mockUserPubkey);
     });
 
     test("renders as plain text if cashu token is invalid", () => {

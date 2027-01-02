@@ -92,6 +92,7 @@ function DisputesDashboard() {
                 dispute.buyerPubkey,
                 dispute.sellerPubkey,
               ],
+              predicate: (payload) => Boolean(payload.token),
             }
           );
           return { ...dispute, token: dm?.token, amount: dm?.amount };

@@ -343,6 +343,12 @@ export function buildP2pkSwapOptions(
   const normalizedBuyerPubkey = normalizeCashuPubkey(buyerCashuPubkey);
   if (!normalizedBuyerPubkey) return undefined;
 
+  if (
+    new Set([sellerPubkey, normalizedBuyerPubkey, arbiterPubkey]).size !== 3
+  ) {
+    return undefined;
+  }
+
   const testLocktimeSeconds = getP2pkTestLocktimeSeconds();
   const locktimeOffsetSeconds = testLocktimeSeconds ?? days * 24 * 60 * 60;
 

@@ -826,4 +826,25 @@ describe("p2pk-checkout", () => {
       ).toBe(requestSentAtMs);
     });
   });
+
+  describe("buildP2pkSwapOptions", () => {
+    it("rejects duplicate buyer/seller/arbiter keys in 2-of-3 swap options", () => {
+      expect(
+        p2pkCheckout.buildP2pkSwapOptions(
+          sellerP2pk,
+          [SELLER_CASHU_PUBKEY],
+          SELLER_CASHU_PUBKEY,
+          "order-dup"
+        )
+      ).toBeUndefined();
+      expect(
+        p2pkCheckout.buildP2pkSwapOptions(
+          sellerP2pk,
+          [ARBITER_CASHU_PUBKEY],
+          ARBITER_CASHU_PUBKEY,
+          "order-dup-2"
+        )
+      ).toBeUndefined();
+    });
+  });
 });

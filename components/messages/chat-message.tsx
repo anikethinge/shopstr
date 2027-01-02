@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from "react";
+import { useContext, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/router";
 import { nip19 } from "nostr-tools";
 import { CheckIcon, ClipboardIcon } from "@heroicons/react/24/outline";
@@ -76,15 +76,20 @@ const ChatMessage = ({
     }
   }, [messageEvent?.content, setBuyerPubkey]);
 
+  const tagsMap = useMemo(
+    () =>
+      new Map(
+        messageEvent.tags
+          .map((tag) => [tag[0], tag[1]]) // Take first two elements regardless of length
+          .filter(
+            (pair): pair is [string, string] =>
+              pair[0] !== undefined && pair[1] !== undefined // Ensure both elements exist
+          )
+      ),
+    [messageEvent.tags]
+  );
+
   useEffect(() => {
-    const tagsMap = new Map(
-      messageEvent.tags
-        .map((tag) => [tag[0], tag[1]]) // Take first two elements regardless of length
-        .filter(
-          (pair): pair is [string, string] =>
-            pair[0] !== undefined && pair[1] !== undefined // Ensure both elements exist
-        )
-    );
     const subject = tagsMap.get("subject") ? tagsMap.get("subject") : null;
     const productAddress = tagsMap.get("a")
       ? tagsMap.get("a")
@@ -101,7 +106,14 @@ const ChatMessage = ({
     setProductAddress?.(productAddress as string);
     setOrderId?.(orderId as string);
     setLocalOrderId(orderId as string);
-  }, [messageEvent]);
+  }, [messageEvent, tagsMap]);
+
+  const resolvedBuyerPubkey =
+    tagsMap.get("b") ||
+    decodeBuyerPubkeyFromContent(messageEvent.content) ||
+    (messageEvent.pubkey === userPubkey ? userPubkey : currentChatPubkey);
+  const resolvedSellerPubkey =
+    messageEvent.pubkey === userPubkey ? currentChatPubkey : userPubkey;
 
   const cashuMatch = messageEvent.content.match(/cashu[A-Za-z]/);
   const cashuPrefix = cashuMatch ? cashuMatch[0] : null;
@@ -191,12 +203,8 @@ const ChatMessage = ({
                 <ClaimButton
                   token={cashuPrefix + tokenAfterCashuVersion}
                   orderId={localOrderId || undefined}
-                  buyerPubkey={messageEvent.pubkey}
-                  sellerPubkey={
-                    messageEvent.pubkey === userPubkey
-                      ? currentChatPubkey
-                      : userPubkey
-                  }
+                  buyerPubkey={resolvedBuyerPubkey}
+                  sellerPubkey={resolvedSellerPubkey}
                 />
                 {copiedToClipboard ? (
                   <CheckIcon className="ml-2 h-5 w-5 text-green-400" />

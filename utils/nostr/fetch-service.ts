@@ -25,6 +25,7 @@ import {
 } from "@/utils/nostr/profile-cache";
 import { isHexPubkey } from "@/utils/nostr/pubkey";
 import {
+  compareReplaceableEvents,
   pickPreferredReplaceableEvent,
   selectPreferredReplaceableEvent,
 } from "@/utils/nostr/replaceable-events";
@@ -2004,6 +2005,7 @@ export const fetchEscrowRecords = async (
       orderId: record.orderId,
       createdAt: record.createdAt,
       content: event.content,
+      eventId: event.id,
     });
   };
 
@@ -2012,8 +2014,10 @@ export const fetchEscrowRecords = async (
   try {
     const dbRes = await fetch(`/api/db/fetch-escrow?pubkey=${userPubkey}`);
     const dbEvents: NostrEvent[] = dbRes.ok ? await dbRes.json() : [];
-    for (const event of dbEvents) {
-      if (event.kind !== BUYER_P2PK_ESCROW_EVENT_KIND) continue;
+    const sortedDbEvents = dbEvents
+      .filter((event) => event.kind === BUYER_P2PK_ESCROW_EVENT_KIND)
+      .sort((a, b) => -compareReplaceableEvents(a, b));
+    for (const event of sortedDbEvents) {
       try {
         await restoreEncryptedRecordFromEvent(event);
       } catch {
@@ -2031,9 +2035,12 @@ export const fetchEscrowRecords = async (
     relays
   );
 
-  const validEscrowEvents = escrowEvents.filter(
-    (e) => e.id && e.sig && e.pubkey && e.kind === BUYER_P2PK_ESCROW_EVENT_KIND
-  );
+  const validEscrowEvents = escrowEvents
+    .filter(
+      (e) =>
+        e.id && e.sig && e.pubkey && e.kind === BUYER_P2PK_ESCROW_EVENT_KIND
+    )
+    .sort((a, b) => -compareReplaceableEvents(a, b));
   if (validEscrowEvents.length > 0) {
     cacheEventsToDatabase(validEscrowEvents).catch((err) =>
       console.error("Failed to cache escrow events to database:", err)

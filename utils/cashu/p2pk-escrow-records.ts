@@ -49,6 +49,7 @@ export interface EncryptedBuyerP2pkEscrowRecord {
   orderId: string;
   createdAt: number;
   content: string;
+  eventId?: string;
 }
 
 export function createBuyerP2pkEscrowRecord(params: {
@@ -203,7 +204,8 @@ function isEncryptedBuyerP2pkEscrowRecord(
     isNonEmptyString(candidate.orderId) &&
     typeof candidate.createdAt === "number" &&
     Number.isFinite(candidate.createdAt) &&
-    isNonEmptyString(candidate.content)
+    isNonEmptyString(candidate.content) &&
+    (candidate.eventId === undefined || isNonEmptyString(candidate.eventId))
   );
 }
 
@@ -255,6 +257,18 @@ function upsertEncryptedBuyerP2pkEscrowRecord(
   );
 
   if (existingIndex >= 0) {
+    const existing = records[existingIndex]!;
+    if (record.createdAt < existing.createdAt) {
+      return;
+    }
+    if (
+      record.createdAt === existing.createdAt &&
+      record.eventId &&
+      existing.eventId &&
+      record.eventId > existing.eventId
+    ) {
+      return;
+    }
     records[existingIndex] = record;
   } else {
     records.push(record);
@@ -332,7 +346,8 @@ export async function getStoredBuyerP2pkEscrowRecords(
 export async function persistBuyerP2pkEscrowRecord(
   nostr: NostrManager | undefined,
   signer: NostrSigner | undefined,
-  record: BuyerP2pkEscrowRecord
+  record: BuyerP2pkEscrowRecord,
+  options?: { skipRegistration?: boolean }
 ): Promise<void> {
   const isRegistrablePhase2Record = Boolean(
     record.buyerCashuPubkey && record.sellerNostrPubkey && record.arbiterPubkey
@@ -359,7 +374,9 @@ export async function persistBuyerP2pkEscrowRecord(
     content,
   });
 
-  await registerEscrowOrderCommitment(signer, normalizedRecord);
+  if (!options?.skipRegistration) {
+    await registerEscrowOrderCommitment(signer, normalizedRecord);
+  }
 
   if (!nostr) return;
 
@@ -373,9 +390,17 @@ export async function persistBuyerP2pkEscrowRecord(
     created_at: normalizedRecord.createdAt,
   };
 
-  await finalizeAndSendNostrEvent(signer, nostr, event, {
+  const sentEvent = await finalizeAndSendNostrEvent(signer, nostr, event, {
     waitForRelayPublish: false,
   });
+  if (sentEvent?.id) {
+    restoreEncryptedEscrowRecordLocally({
+      orderId: normalizedRecord.orderId,
+      createdAt: normalizedRecord.createdAt,
+      content,
+      eventId: sentEvent.id,
+    });
+  }
 }
 
 // Update with the app's active Nostr signer because the record is encrypted
@@ -398,7 +423,13 @@ export async function updateDisputeStatusWithSigner(
   const updatedRecord: BuyerP2pkEscrowRecord = {
     ...existingRecord,
     disputeStatus: status,
+    createdAt: Math.max(
+      Math.floor(Date.now() / 1000),
+      existingRecord.createdAt + 1
+    ),
   };
 
-  await persistBuyerP2pkEscrowRecord(nostr, signer, updatedRecord);
+  await persistBuyerP2pkEscrowRecord(nostr, signer, updatedRecord, {
+    skipRegistration: true,
+  });
 }
