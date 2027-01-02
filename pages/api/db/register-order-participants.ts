@@ -32,17 +32,28 @@ type ParsedProductAddress = { sellerPubkey: string; dTag: string };
 function isZapsnagNote(value: unknown): value is Event {
   if (typeof value !== "object" || value === null) return false;
   const event = value as Partial<Event>;
-  return (
-    event.kind === 1 &&
-    typeof event.id === "string" &&
-    HEX_32_BYTE.test(event.id) &&
-    typeof event.pubkey === "string" &&
-    HEX_32_BYTE.test(event.pubkey) &&
-    typeof event.created_at === "number" &&
-    typeof event.content === "string" &&
-    typeof event.sig === "string" &&
-    Array.isArray(event.tags)
+  if (
+    event.kind !== 1 ||
+    typeof event.id !== "string" ||
+    !HEX_32_BYTE.test(event.id) ||
+    typeof event.pubkey !== "string" ||
+    !HEX_32_BYTE.test(event.pubkey) ||
+    typeof event.created_at !== "number" ||
+    typeof event.content !== "string" ||
+    typeof event.sig !== "string" ||
+    !Array.isArray(event.tags)
+  ) {
+    return false;
+  }
+  const hasZapsnagTag = event.tags.some(
+    (tag) =>
+      Array.isArray(tag) &&
+      tag[0] === "t" &&
+      typeof tag[1] === "string" &&
+      (tag[1].toLowerCase() === "zapsnag" ||
+        tag[1].toLowerCase() === "shopstr-zapsnag")
   );
+  return hasZapsnagTag || /#zapsnag\b/i.test(event.content);
 }
 
 function isRegistrationBody(

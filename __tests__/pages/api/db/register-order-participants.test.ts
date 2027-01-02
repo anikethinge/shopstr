@@ -306,6 +306,25 @@ describe("/api/db/register-order-participants", () => {
       expect(registerOrderParticipantsMock).not.toHaveBeenCalled();
     });
 
+    it("rejects a plain kind: 1 social note lacking Zapsnag markers", async () => {
+      const res = createResponse();
+      await handler(
+        createRequest({
+          orderId: ORDER_ID,
+          productEvent: {
+            ...ZAPSNAG_NOTE,
+            tags: [["t", "nostr"]],
+            content: "Just saying hello",
+          },
+        }),
+        res as any
+      );
+
+      expect(res.statusCode).toBe(400);
+      expect(verifyEventMock).not.toHaveBeenCalled();
+      expect(registerOrderParticipantsMock).not.toHaveBeenCalled();
+    });
+
     it("rejects buyers ordering from their own note", async () => {
       verifyNip98RequestMock.mockResolvedValue({ ok: true, pubkey: SELLER });
       const res = createResponse();

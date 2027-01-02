@@ -67,8 +67,11 @@ jest.mock("@heroicons/react/24/outline", () => ({
 
 const mockLightningAddressInstances: any[] = [];
 
+const mockGetSatoshiValue = jest.fn();
+
 jest.mock("@getalby/lightning-tools", () => {
   return {
+    getSatoshiValue: (...args: any[]) => mockGetSatoshiValue(...args),
     LightningAddress: jest.fn().mockImplementation(() => {
       const instance = {
         nostrPubkey: "lnurl-provider-pubkey",
@@ -448,7 +451,8 @@ describe("ZapsnagButton Component", () => {
     expect(giftWrapHelpers.sendGiftWrappedMessageEvent).toHaveBeenCalledWith(
       mockNostrManager,
       finalEvent,
-      mockSigner
+      mockSigner,
+      { requireDurableCache: true, requireRelayDelivery: true }
     );
 
     expect(LightningAddress).toHaveBeenCalledWith("seller@alby.com");
@@ -990,6 +994,128 @@ describe("ZapsnagButton Component", () => {
     );
     expect(window.alert).not.toHaveBeenCalledWith(
       expect.stringContaining("Order failed:")
+    );
+  });
+
+  test("converts fiat USD price to sats for mount inventory check and zap purchase", async () => {
+    const usdProduct: ProductData = {
+      ...mockProduct,
+      price: 50,
+      currency: "USD",
+      totalCost: 50,
+      quantity: 3,
+    };
+    mockGetSatoshiValue.mockResolvedValue(50000);
+    const receipt = { id: "usd-receipt" };
+    mockNostrManager.fetch
+      .mockResolvedValueOnce([
+        {
+          created_at: 100,
+          content: JSON.stringify({ lud16: "seller@alby.com" }),
+        },
+      ])
+      .mockResolvedValueOnce([receipt])
+      // handleBuy live stock re-check
+      .mockResolvedValueOnce([receipt]);
+
+    (zapValidator.validateZapReceipt as jest.Mock).mockResolvedValue({
+      valid: true,
+    });
+
+    renderComponent({}, usdProduct);
+
+    await waitFor(() => {
+      expect(mockGetSatoshiValue).toHaveBeenCalledWith({
+        amount: 50,
+        currency: "USD",
+      });
+      expect(zapValidator.validateSingleReceipt).toHaveBeenCalledWith(
+        receipt,
+        expect.objectContaining({
+          expectedAmountSats: 50000,
+        })
+      );
+    });
+
+    fireEvent.click(await screen.findByText(/Zap to Buy \(2 left\)/i));
+    expect(screen.getByText("Total: 50000 sats (50 USD)")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Full Name"), {
+      target: { value: "Buyer" },
+    });
+    fireEvent.change(screen.getByLabelText("Street Address"), {
+      target: { value: "Road" },
+    });
+    fireEvent.change(screen.getByLabelText("City"), {
+      target: { value: "Town" },
+    });
+    fireEvent.change(screen.getByLabelText("Postal / Zip Code"), {
+      target: { value: "123" },
+    });
+    fireEvent.change(screen.getByLabelText("Country"), {
+      target: { value: "US" },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText("Confirm & Zap"));
+    });
+
+    const lnInstance = mockLightningAddressInstances[0]!;
+    expect(lnInstance.zap).toHaveBeenCalledWith(
+      expect.objectContaining({ satoshi: 50000 })
+    );
+    expect(zapValidator.validateZapReceipt).toHaveBeenCalledWith(
+      mockNostrManager,
+      expect.objectContaining({ expectedAmountSats: 50000 })
+    );
+  });
+
+  test("re-checks stock before paying and aborts if last item sold after mount", async () => {
+    const qtyProduct: ProductData = { ...mockProduct, quantity: 1 };
+    const receipt = { id: "receipt-1" };
+    mockNostrManager.fetch
+      .mockResolvedValueOnce([
+        {
+          created_at: 100,
+          content: JSON.stringify({ lud16: "seller@alby.com" }),
+        },
+      ])
+      // Mount check sees 0 sold
+      .mockResolvedValueOnce([])
+      // handleBuy live check sees 1 sold (sold out)
+      .mockResolvedValueOnce([receipt]);
+
+    renderComponent({}, qtyProduct);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Zap to Buy \(1 left\)/i)).toBeEnabled();
+    });
+
+    fireEvent.click(screen.getByText(/Zap to Buy \(1 left\)/i));
+    fireEvent.change(screen.getByLabelText("Full Name"), {
+      target: { value: "Buyer" },
+    });
+    fireEvent.change(screen.getByLabelText("Street Address"), {
+      target: { value: "Road" },
+    });
+    fireEvent.change(screen.getByLabelText("City"), {
+      target: { value: "Town" },
+    });
+    fireEvent.change(screen.getByLabelText("Postal / Zip Code"), {
+      target: { value: "123" },
+    });
+    fireEvent.change(screen.getByLabelText("Country"), {
+      target: { value: "US" },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText("Confirm & Zap"));
+    });
+
+    const lnInstance = mockLightningAddressInstances[0]!;
+    expect(lnInstance.zap).not.toHaveBeenCalled();
+    expect(window.alert).toHaveBeenCalledWith(
+      expect.stringContaining("This item is sold out.")
     );
   });
 });

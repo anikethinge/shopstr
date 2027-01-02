@@ -9,7 +9,7 @@ import {
   useDisclosure,
 } from "@heroui/react";
 import { BoltIcon } from "@heroicons/react/24/outline";
-import { LightningAddress } from "@getalby/lightning-tools";
+import { getSatoshiValue, LightningAddress } from "@getalby/lightning-tools";
 import { NostrWebLNProvider } from "@getalby/sdk";
 import {
   NostrContext,
@@ -88,7 +88,11 @@ async function resolveSellerZapContext(
     if (kind0) {
       try {
         const content = JSON.parse(kind0.content || "{}");
-        lud16 = content.lud16 || content.lnurl || "";
+        const candidate =
+          typeof content.lud16 === "string" ? content.lud16.trim() : "";
+        if (candidate.includes("@")) {
+          lud16 = candidate;
+        }
       } catch (e) {
         console.warn("Failed to parse seller profile", e);
       }
@@ -114,12 +118,62 @@ async function resolveSellerZapContext(
 
 import { storage, STORAGE_KEYS } from "@/utils/storage";
 
+function isSatCurrency(currency?: string): boolean {
+  const normalized = (currency || "sats").trim().toUpperCase();
+  return (
+    normalized === "SAT" || normalized === "SATS" || normalized === "SATOSHI"
+  );
+}
+
+async function resolveZapsnagAmountSats(product: ProductData): Promise<number> {
+  if (
+    product.price === undefined ||
+    !Number.isFinite(product.price) ||
+    product.price <= 0
+  ) {
+    throw new Error("Could not determine a valid price. Cannot Zap.");
+  }
+
+  if (isSatCurrency(product.currency)) {
+    return Math.ceil(product.price);
+  }
+
+  const currency = product.currency.trim().toUpperCase();
+  const converted = await getSatoshiValue({
+    amount: product.price,
+    currency,
+  });
+  const sats = Math.ceil(Number(converted));
+  if (!Number.isFinite(sats) || sats < 1) {
+    throw new Error(`Could not convert ${product.price} ${currency} to sats.`);
+  }
+  return sats;
+}
+
 export default function ZapsnagButton({ product }: { product: ProductData }) {
   const { isOpen, onOpen, onClose } = useDisclosure();
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState("");
   const [soldCount, setSoldCount] = useState(0);
-  const [isCheckingInventory, setIsCheckingInventory] = useState(true);
+  const [isCheckingInventory, setIsCheckingInventory] = useState(() =>
+    Boolean(
+      (product.quantity && product.quantity > 0) ||
+      (product.price !== undefined &&
+        Number.isFinite(product.price) &&
+        product.price > 0 &&
+        !isSatCurrency(product.currency))
+    )
+  );
+  const [resolvedPriceSats, setResolvedPriceSats] = useState<number | null>(
+    () =>
+      product.price !== undefined &&
+      Number.isFinite(product.price) &&
+      product.price > 0 &&
+      isSatCurrency(product.currency)
+        ? Math.ceil(product.price)
+        : null
+  );
+  const [priceConversionFailed, setPriceConversionFailed] = useState(false);
 
   const [shippingInfo, setShippingInfo] = useState({
     name: "",
@@ -150,21 +204,56 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
   }, []);
 
   useEffect(() => {
-    const checkInventory = async () => {
-      if (!nostrManager || !product.id) {
-        setIsCheckingInventory(false);
+    let cancelled = false;
+    const syncPriceAndInventory = async () => {
+      if (
+        product.price === undefined ||
+        !Number.isFinite(product.price) ||
+        product.price <= 0
+      ) {
+        if (!cancelled) {
+          setResolvedPriceSats(null);
+          setIsCheckingInventory(false);
+        }
         return;
       }
 
+      let expectedAmountSats: number;
+      if (isSatCurrency(product.currency)) {
+        expectedAmountSats = Math.ceil(product.price);
+        if (!cancelled) {
+          setResolvedPriceSats(expectedAmountSats);
+          setPriceConversionFailed(false);
+        }
+      } else {
+        try {
+          expectedAmountSats = await resolveZapsnagAmountSats(product);
+          if (!cancelled) {
+            setResolvedPriceSats(expectedAmountSats);
+            setPriceConversionFailed(false);
+          }
+        } catch (e) {
+          console.error("Failed to resolve Zapsnag price in sats", e);
+          if (!cancelled) {
+            setResolvedPriceSats(null);
+            setPriceConversionFailed(true);
+            setIsCheckingInventory(false);
+          }
+          return;
+        }
+      }
+
       if (
+        !nostrManager ||
+        !product.id ||
         !product.quantity ||
-        product.quantity <= 0 ||
-        product.price === undefined
+        product.quantity <= 0
       ) {
-        setIsCheckingInventory(false);
+        if (!cancelled) {
+          setIsCheckingInventory(false);
+        }
         return;
       }
-      const productPrice = product.price;
 
       try {
         const { zapRecipientPubkey } = await getSellerZapContext(
@@ -183,7 +272,7 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
             // the LNURL provider's signing key — accept both so zaps made
             // outside Shopstr still count toward inventory.
             alternateRecipientPubkeys: [product.pubkey],
-            expectedAmountSats: productPrice,
+            expectedAmountSats,
             // Buyers may tip above the listed price; require at least the
             // product price so a forged "sale" still costs a real full-price
             // zap (prevents cheap sold-out griefing). Note: sales made
@@ -194,24 +283,26 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
           });
           if (result.valid) count++;
         }
-        setSoldCount(count);
+        if (!cancelled) {
+          setSoldCount(count);
+        }
       } catch (e) {
         console.error("Failed to check inventory", e);
       } finally {
-        setIsCheckingInventory(false);
+        if (!cancelled) {
+          setIsCheckingInventory(false);
+        }
       }
     };
-    checkInventory();
-  }, [
-    nostrManager,
-    product.id,
-    product.price,
-    product.pubkey,
-    product.quantity,
-  ]);
+    syncPriceAndInventory();
+    return () => {
+      cancelled = true;
+    };
+  }, [nostrManager, product]);
 
   const handleBuy = async () => {
     let originalWebLN: any;
+    let nwcProvider: NostrWebLNProvider | null = null;
     if (!signer || !isLoggedIn || !userPubkey) {
       alert("Please sign in to purchase.");
       return;
@@ -223,17 +314,49 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
       return;
     }
 
-    if (product.price === undefined || product.price <= 0) {
+    if (
+      product.price === undefined ||
+      !Number.isFinite(product.price) ||
+      product.price <= 0
+    ) {
       alert("Could not determine a valid price. Cannot Zap.");
       return;
     }
-    const productPrice = product.price;
 
     setLoading(true);
-    setStatus("Finding seller address...");
+    setStatus("Resolving price & seller address...");
     try {
+      const amountSats = await resolveZapsnagAmountSats(product);
+      setResolvedPriceSats(amountSats);
+      setPriceConversionFailed(false);
+
       const { lightningAddress: ln, zapRecipientPubkey } =
         await getSellerZapContext(nostrManager, product.pubkey);
+
+      if (product.quantity && product.quantity > 0) {
+        setStatus("Checking remaining stock...");
+        const receiptEvents = await nostrManager.fetch([
+          { kinds: [9735], "#e": [product.id] },
+        ]);
+        let liveSoldCount = 0;
+        for (const event of receiptEvents) {
+          const result = validateSingleReceipt(event, {
+            productId: product.id,
+            expectedRecipientPubkey: zapRecipientPubkey,
+            expectedReceiptSignerPubkey: zapRecipientPubkey,
+            alternateRecipientPubkeys: [product.pubkey],
+            expectedAmountSats: amountSats,
+            allowOverpayment: true,
+            minTimestamp: 0,
+            skipFreshnessCheck: true,
+          });
+          if (result.valid) liveSoldCount++;
+        }
+        setSoldCount(liveSoldCount);
+        if (liveSoldCount >= product.quantity) {
+          throw new Error("This item is sold out.");
+        }
+      }
 
       originalWebLN = (window as any).webln;
       const nwcString = unlockedNWCString
@@ -242,7 +365,7 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
           ? await ensureUnlocked?.()
           : null;
       if (nwcString) {
-        const nwcProvider = new NostrWebLNProvider({
+        nwcProvider = new NostrWebLNProvider({
           nostrWalletConnectUrl: nwcString,
         });
         await nwcProvider.enable();
@@ -304,7 +427,7 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
           : ["wss://relay.damus.io", "wss://nos.lol"];
 
       const zapArgs = {
-        satoshi: productPrice,
+        satoshi: amountSats,
         comment: `Order #${orderId}`,
         e: product.id,
         relays: targetRelays,
@@ -323,7 +446,10 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
 
       setStatus("Sending order details...");
       try {
-        await sendGiftWrappedMessageEvent(nostrManager!, finalEvent, signer);
+        await sendGiftWrappedMessageEvent(nostrManager!, finalEvent, signer, {
+          requireDurableCache: true,
+          requireRelayDelivery: true,
+        });
       } catch (dmError: any) {
         console.error("Failed to send order DM after payment:", dmError);
         alert(
@@ -337,7 +463,7 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
         productId: product.id,
         expectedRecipientPubkey: zapRecipientPubkey,
         expectedReceiptSignerPubkey: zapRecipientPubkey,
-        expectedAmountSats: productPrice,
+        expectedAmountSats: amountSats,
         minTimestamp: startTime,
         expectedPreimage: response.preimage,
       });
@@ -360,6 +486,11 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
     } finally {
       if ((window as any).webln !== originalWebLN) {
         (window as any).webln = originalWebLN;
+      }
+      try {
+        nwcProvider?.close?.();
+      } catch {
+        // Ignore provider cleanup failures
       }
       setLoading(false);
       setStatus("");
@@ -388,11 +519,15 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
       >
         {isCheckingInventory
           ? "Checking Stock..."
-          : isSoldOut
-            ? "Sold Out"
-            : remaining !== null
-              ? `Zap to Buy (${remaining} left)`
-              : `Zap to Buy (${product.price} sats)`}
+          : priceConversionFailed
+            ? "Price unavailable"
+            : isSoldOut
+              ? "Sold Out"
+              : remaining !== null
+                ? `Zap to Buy (${remaining} left)`
+                : resolvedPriceSats !== null
+                  ? `Zap to Buy (${resolvedPriceSats} sats)`
+                  : `Zap to Buy (${product.price} ${product.currency || "sats"})`}
       </Button>
 
       <Modal isOpen={isOpen} onClose={onClose} size="2xl">
@@ -480,14 +615,27 @@ export default function ZapsnagButton({ product }: { product: ProductData }) {
             </div>
 
             <div className="py-6 text-center text-xl font-bold">
-              Total: {product.price} sats
+              {resolvedPriceSats !== null ? (
+                isSatCurrency(product.currency) ? (
+                  <>Total: {resolvedPriceSats} sats</>
+                ) : (
+                  <>
+                    Total: {resolvedPriceSats} sats ({product.price}{" "}
+                    {product.currency})
+                  </>
+                )
+              ) : priceConversionFailed ? (
+                <>Unable to resolve sats price for {product.currency}</>
+              ) : (
+                <>Resolving sats total...</>
+              )}
             </div>
 
             <Button
               isLoading={loading}
               className={SHOPSTRBUTTONCLASSNAMES}
               onClick={handleBuy}
-              isDisabled={!isValid || loading}
+              isDisabled={!isValid || loading || priceConversionFailed}
             >
               {loading ? status : "Confirm & Zap"}
             </Button>
