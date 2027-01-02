@@ -558,64 +558,99 @@ export default function ClaimButton({
         return;
       }
 
-      // Non-P2PK path: plain proofs are immediately spendable; store directly.
-      const proofsStates = await wallet?.checkProofsStates(proofs);
-      const spentYs = proofsStates
-        ? new Set(
-            proofsStates
-              .filter((state) => state.state === "SPENT")
-              .map((state) => state.Y)
-          )
-        : new Set();
-      if (spentYs.size === 0) {
-        const uniqueProofs = proofs.filter(
-          (proof: Proof) => !tokens.some((token: Proof) => token.C === proof.C)
-        );
-        if (JSON.stringify(uniqueProofs) != JSON.stringify(proofs)) {
-          setIsDuplicateToken(true);
+      // Non-P2PK path: swap incoming bearer proofs at the mint for fresh secrets
+      // so the sender cannot double-spend the original proofs after claim.
+      await wallet!.loadMint();
+      let freshProofs: Proof[];
+      try {
+        freshProofs = await wallet!.receive(proofs);
+      } catch (receiveError) {
+        const msg =
+          receiveError instanceof Error
+            ? receiveError.message.toLowerCase()
+            : "";
+        if (msg.includes("spent") || msg.includes("already")) {
+          setIsSpent(true);
           setIsRedeeming(false);
           return;
         }
-        await publishProofEvent(
-          nostr!,
-          signer!,
-          tokenMint,
-          uniqueProofs,
-          "in",
-          tokenAmount.toString()
-        );
-        const tokenArray = [...tokens, ...uniqueProofs];
-        storage.setJson(STORAGE_KEYS.TOKENS, tokenArray);
-        if (!mints.includes(tokenMint)) {
-          const updatedMints = [...mints, tokenMint];
-          storage.setJson(STORAGE_KEYS.MINTS, updatedMints);
-          if (cashuPrivkey) {
+        throw receiveError;
+      }
+      if (!freshProofs || freshProofs.length === 0) {
+        setIsInvalidToken(true);
+        setIsRedeeming(false);
+        return;
+      }
+
+      const {
+        tokens: freshTokens,
+        mints: freshMints,
+        history: freshHistory,
+      } = getLocalStorageData();
+      const receivedAmount = sumProofAmounts(freshProofs);
+      const uniqueProofs = freshProofs.filter(
+        (proof: Proof) =>
+          !freshTokens.some(
+            (token: Proof) =>
+              (Boolean(proof.secret) && token.secret === proof.secret) ||
+              (Boolean(proof.C) && token.C === proof.C)
+          )
+      );
+      if (uniqueProofs.length !== freshProofs.length) {
+        setIsDuplicateToken(true);
+        setIsRedeeming(false);
+        return;
+      }
+      const tokenArray = [...freshTokens, ...uniqueProofs];
+      storage.setJson(STORAGE_KEYS.TOKENS, tokenArray);
+      if (!freshMints.includes(tokenMint)) {
+        const updatedMints = [...freshMints, tokenMint];
+        storage.setJson(STORAGE_KEYS.MINTS, updatedMints);
+        if (cashuPrivkey) {
+          try {
             await publishWalletEvent(
               nostr!,
               signer!,
               { cashuPubkey, cashuPrivkey },
               { mints: updatedMints }
             );
+          } catch (walletPublishError) {
+            console.warn(
+              "[claim-button] wallet event publish failed; mint saved locally:",
+              walletPublishError
+            );
           }
         }
-        if (isInvalid) {
-          setIsInvalidSuccess(true);
-        } else {
-          setIsReceived(true);
-        }
-        setIsRedeeming(false);
-        storage.setJson(STORAGE_KEYS.HISTORY, [
-          {
-            type: TRANSACTION_TYPES.RECEIVE,
-            amount: tokenAmount,
-            date: Math.floor(Date.now() / 1000),
-          },
-          ...history,
-        ]);
-      } else {
-        setIsSpent(true);
-        setIsRedeeming(false);
       }
+      storage.setJson(STORAGE_KEYS.HISTORY, [
+        {
+          type: TRANSACTION_TYPES.RECEIVE,
+          amount: receivedAmount,
+          date: Math.floor(Date.now() / 1000),
+        },
+        ...freshHistory,
+      ]);
+      try {
+        await publishProofEvent(
+          nostr!,
+          signer!,
+          tokenMint,
+          uniqueProofs,
+          "in",
+          receivedAmount.toString()
+        );
+      } catch (proofPublishError) {
+        console.warn(
+          "[claim-button] proof event publish failed; swapped proofs are safe in localStorage:",
+          proofPublishError
+        );
+      }
+      if (isInvalid) {
+        setIsInvalidSuccess(true);
+      } else {
+        setIsReceived(true);
+      }
+      setIsRedeeming(false);
     } catch {
       setIsInvalidToken(true);
       setIsRedeeming(false);

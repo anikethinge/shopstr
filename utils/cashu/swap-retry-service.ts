@@ -80,6 +80,11 @@ export async function safeSwap(
     outputConfig?: OutputConfig;
     swapRetry?: MintRetryOptions;
     checkRetry?: MintRetryOptions;
+    /**
+     * Skip `wallet.sendOffline()` and force an online `/v1/swap` at the mint.
+     * Required when settling untrusted external buyer tokens.
+     */
+    forceOnlineSwap?: boolean;
   } = {}
 ): Promise<SwapOutcome> {
   const swapOpts = { ...DEFAULT_SWAP_OPTS, ...options.swapRetry };
@@ -87,6 +92,29 @@ export async function safeSwap(
 
   let originalError: unknown;
   try {
+    if (
+      options.forceOnlineSwap &&
+      typeof (wallet as { prepareSwapToSend?: unknown }).prepareSwapToSend ===
+        "function" &&
+      typeof (wallet as { completeSwap?: unknown }).completeSwap === "function"
+    ) {
+      const prepared = await wallet.prepareSwapToSend(
+        amount,
+        inputProofs,
+        options.sendConfig,
+        options.outputConfig
+      );
+      const response = await withMintRetry(
+        () => wallet.completeSwap(prepared, options.sendConfig?.privkey),
+        swapOpts
+      );
+      return {
+        status: "swapped",
+        keep: response.keep ?? [],
+        send: response.send ?? [],
+      };
+    }
+
     const response = await withMintRetry(
       () =>
         wallet.send(

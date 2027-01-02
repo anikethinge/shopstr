@@ -165,6 +165,7 @@ function makeMockWallet(overrides: Record<string, unknown> = {}) {
     loadMint: jest.fn().mockResolvedValue(undefined),
     decodeToken: jest.fn(() => mockGetDecodedToken()),
     checkProofsStates: jest.fn(),
+    receive: jest.fn().mockResolvedValue([]),
     ...overrides,
   };
 }
@@ -274,9 +275,7 @@ describe("ReceiveButton", () => {
       makeMockWallet({
         loadMint,
         decodeToken,
-        checkProofsStates: jest
-          .fn()
-          .mockResolvedValue([{ state: "UNSPENT", Y: "Y1" }]),
+        receive: jest.fn().mockResolvedValue(mockProofs),
       })
     );
 
@@ -310,15 +309,21 @@ describe("ReceiveButton", () => {
         C: "C1",
       },
     ];
+    const receive = jest.fn().mockResolvedValue([
+      {
+        id: "test",
+        amount: { toNumber: () => 10 },
+        secret: "fresh-bearer-secret",
+        C: "C_fresh_bearer",
+      },
+    ]);
     mockGetDecodedToken.mockReturnValue({
       mint: "https://testmint.com",
       proofs: mockProofs,
     });
     MockCashuWallet.mockImplementation(() =>
       makeMockWallet({
-        checkProofsStates: jest
-          .fn()
-          .mockResolvedValue([{ state: "UNSPENT", Y: "Y1" }]),
+        receive,
       })
     );
 
@@ -337,6 +342,15 @@ describe("ReceiveButton", () => {
 
     const successModal = await screen.findByText("Token successfully claimed!");
     expect(successModal).toBeInTheDocument();
+    expect(receive).toHaveBeenCalledWith(mockProofs);
+    expect(Storage.prototype.setItem).toHaveBeenCalledWith(
+      "tokens",
+      expect.stringContaining("fresh-bearer-secret")
+    );
+    expect(Storage.prototype.setItem).not.toHaveBeenCalledWith(
+      "tokens",
+      expect.stringContaining('"C":"C1"')
+    );
 
     const closeButton = screen.getByRole("button", { name: /close/i });
     fireEvent.click(closeButton);
@@ -434,9 +448,7 @@ describe("ReceiveButton", () => {
     });
     MockCashuWallet.mockImplementation(() =>
       makeMockWallet({
-        checkProofsStates: jest
-          .fn()
-          .mockResolvedValue([{ state: "SPENT", Y: "Y1" }]),
+        receive: jest.fn().mockRejectedValue(new Error("Token already spent")),
       })
     );
 
@@ -479,9 +491,7 @@ describe("ReceiveButton", () => {
     });
     MockCashuWallet.mockImplementation(() =>
       makeMockWallet({
-        checkProofsStates: jest
-          .fn()
-          .mockResolvedValue([{ state: "UNSPENT", Y: "Y1" }]),
+        receive: jest.fn().mockResolvedValue([mockProof]),
       })
     );
 
@@ -572,7 +582,7 @@ describe("ReceiveButton", () => {
     });
     MockCashuWallet.mockImplementation(() =>
       makeMockWallet({
-        checkProofsStates: jest.fn().mockImplementation(async () => {
+        receive: jest.fn().mockImplementation(async () => {
           window.localStorage.setItem(
             "tokens",
             JSON.stringify([concurrentProof])
@@ -581,7 +591,7 @@ describe("ReceiveButton", () => {
             "history",
             JSON.stringify([concurrentHistory])
           );
-          return [{ state: "UNSPENT", Y: "Y1" }];
+          return [incomingProof];
         }),
       })
     );
@@ -638,12 +648,12 @@ describe("ReceiveButton", () => {
     });
     MockCashuWallet.mockImplementation(() =>
       makeMockWallet({
-        checkProofsStates: jest.fn().mockImplementation(async () => {
+        receive: jest.fn().mockImplementation(async () => {
           window.localStorage.setItem(
             "tokens",
             JSON.stringify([incomingProof])
           );
-          return [{ state: "UNSPENT", Y: "Y1" }];
+          return [incomingProof];
         }),
       })
     );
@@ -660,5 +670,53 @@ describe("ReceiveButton", () => {
     );
 
     expect(await screen.findByText("Duplicate token!")).toBeInTheDocument();
+  });
+
+  test("keeps claimed token and does not show Invalid token when publishProofEvent fails", async () => {
+    const user = userEvent.setup();
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const freshProof = {
+      id: "test",
+      amount: { toNumber: () => 10 },
+      secret: "fresh_secret_relays_down",
+      C: "C_fresh_relays_down",
+    };
+    mockGetDecodedToken.mockReturnValue({
+      mint: "https://testmint.com",
+      proofs: [
+        {
+          id: "test",
+          amount: { toNumber: () => 10 },
+          secret: "orig",
+          C: "C_orig",
+        },
+      ],
+    });
+    MockCashuWallet.mockImplementation(() =>
+      makeMockWallet({
+        receive: jest.fn().mockResolvedValue([freshProof]),
+      })
+    );
+    mockPublishProofEvent.mockRejectedValue(new Error("relays unreachable"));
+
+    renderWithProviders(<ReceiveButton />);
+    fireEvent.click(screen.getByRole("button", { name: /Receive/i }));
+    const receiveModal = await screen.findByRole("dialog");
+    await user.type(
+      within(receiveModal).getByLabelText(/Cashu token string/i),
+      VALID_TOKEN
+    );
+    fireEvent.click(
+      within(receiveModal).getByRole("button", { name: /Receive/i })
+    );
+
+    expect(
+      await screen.findByText("Token successfully claimed!")
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Invalid token!")).not.toBeInTheDocument();
+    expect(JSON.parse(window.localStorage.getItem("tokens") || "[]")).toEqual([
+      expect.objectContaining({ secret: "fresh_secret_relays_down" }),
+    ]);
+    warnSpy.mockRestore();
   });
 });

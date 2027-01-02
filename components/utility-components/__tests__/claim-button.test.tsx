@@ -521,28 +521,33 @@ describe("ClaimButton — non-P2PK token (regression)", () => {
     ).toBeInTheDocument();
   });
 
-  test("receive path stores original proofs and calls publishProofEvent", async () => {
+  test("receive path swaps plain proofs via wallet.receive and stores fresh proofs", async () => {
     renderClaimButton();
     fireEvent.click(await screen.findByRole("button", { name: /Claim/i }));
     fireEvent.click(await screen.findByRole("button", { name: /^Receive$/i }));
 
+    const walletInstance = MockCashuWallet.mock.results[0]!.value;
+    await waitFor(() =>
+      expect(walletInstance.receive).toHaveBeenCalledWith([mockProof])
+    );
     await waitFor(() =>
       expect(mockPublishProofEvent).toHaveBeenCalledWith(
         mockNostr,
         mockSigner,
         "https://testmint.com",
-        [mockProof],
+        [mockFreshProof],
         "in",
         "100"
       )
     );
     expect(Storage.prototype.setItem).toHaveBeenCalledWith(
       "tokens",
+      JSON.stringify([mockFreshProof])
+    );
+    expect(Storage.prototype.setItem).not.toHaveBeenCalledWith(
+      "tokens",
       JSON.stringify([mockProof])
     );
-    // wallet.receive must NOT be called for plain proofs
-    const walletInstance = MockCashuWallet.mock.results[0]!.value;
-    expect(walletInstance.receive).not.toHaveBeenCalled();
   });
 
   test("redeem path passes NO privkey to safeSwap for plain token", async () => {

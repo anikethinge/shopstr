@@ -101,12 +101,19 @@ const ReceiveButton = () => {
       const updatedMints = [...mints, tokenMint];
       storage.setJson(STORAGE_KEYS.MINTS, updatedMints);
       if (cashuPrivkey) {
-        await publishWalletEvent(
-          nostr!,
-          signer!,
-          { cashuPubkey, cashuPrivkey },
-          { mints: updatedMints }
-        );
+        try {
+          await publishWalletEvent(
+            nostr!,
+            signer!,
+            { cashuPubkey, cashuPrivkey },
+            { mints: updatedMints }
+          );
+        } catch (walletPublishError) {
+          console.warn(
+            "[receive-button] wallet event publish failed; mint saved locally:",
+            walletPublishError
+          );
+        }
       }
     }
     setIsClaimed(true);
@@ -120,14 +127,21 @@ const ReceiveButton = () => {
       },
       ...history,
     ]);
-    await publishProofEvent(
-      nostr!,
-      signer!,
-      tokenMint,
-      uniqueProofs,
-      "in",
-      transactionAmount.toString()
-    );
+    try {
+      await publishProofEvent(
+        nostr!,
+        signer!,
+        tokenMint,
+        uniqueProofs,
+        "in",
+        transactionAmount.toString()
+      );
+    } catch (proofPublishError) {
+      console.warn(
+        "[receive-button] proof event publish failed; swapped proofs are safe in localStorage:",
+        proofPublishError
+      );
+    }
     return true;
   };
 
@@ -169,17 +183,31 @@ const ReceiveButton = () => {
         return;
       }
 
-      const proofsStates = await wallet.checkProofsStates(tokenProofs);
-      const spentYs = new Set(
-        proofsStates
-          .filter((state) => state.state === "SPENT")
-          .map((state) => state.Y)
-      );
-      if (spentYs.size === 0) {
-        await storeReceivedProofs(tokenMint, tokenProofs, transactionAmount);
-      } else {
-        setIsSpent(true);
+      // Non-P2PK bearer tokens must also be swapped at the mint via wallet.receive
+      // so the sender cannot retain and double-spend the original secrets.
+      let freshProofs: Proof[];
+      try {
+        freshProofs = await wallet.receive(tokenProofs);
+      } catch (receiveError) {
+        const msg =
+          receiveError instanceof Error
+            ? receiveError.message.toLowerCase()
+            : "";
+        if (msg.includes("spent") || msg.includes("already")) {
+          setIsSpent(true);
+          return;
+        }
+        throw receiveError;
       }
+      if (!freshProofs || freshProofs.length === 0) {
+        setIsInvalidToken(true);
+        return;
+      }
+      await storeReceivedProofs(
+        tokenMint,
+        freshProofs,
+        sumProofAmounts(freshProofs)
+      );
     } catch {
       setIsInvalidToken(true);
     }

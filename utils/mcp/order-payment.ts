@@ -46,12 +46,30 @@ export async function swapCashuPayment(
   mintUrl: string,
   sellerAmount: number
 ): Promise<CashuSettlement> {
-  const wallet = new CashuWallet(new CashuMint(mintUrl));
+  const wallet = new CashuWallet(new CashuMint(mintUrl), { unit: "sat" });
   await wallet.loadMint();
   const inputProofs = wallet.decodeToken(token).proofs;
 
+  if (typeof wallet.keyChain?.getKeysets === "function") {
+    const satKeysetIds = new Set(
+      wallet.keyChain.getKeysets().map((keyset) => keyset.id)
+    );
+    if (
+      satKeysetIds.size === 0 ||
+      inputProofs.some((proof) => !proof.id || !satKeysetIds.has(proof.id))
+    ) {
+      throw new OrderPaymentError(
+        400,
+        "Cashu token contains proofs from an unknown or non-sat keyset."
+      );
+    }
+  }
+
+  // Force an online mint swap so untrusted tokens matching exact amount + fee
+  // cannot bypass verification via cashu-ts offline exact-match selection.
   const outcome = await safeSwap(wallet, sellerAmount, inputProofs, {
     sendConfig: { includeFees: true },
+    forceOnlineSwap: true,
   });
 
   if (outcome.status === "unswapped") {
@@ -68,6 +86,41 @@ export async function swapCashuPayment(
   }
 
   const { send, keep } = outcome;
+
+  // Reject tokens padded with unverified excess inputs if completeSwap carried
+  // unselected original proofs straight through into keep.
+  const inputKeys = new Set(
+    inputProofs.map((p) => p.secret || p.C).filter(Boolean)
+  );
+  const unselectedInputs = keep.filter((proof) => {
+    const key = proof.secret || proof.C;
+    return Boolean(key && inputKeys.has(key));
+  });
+  if (
+    unselectedInputs.length > 0 &&
+    typeof wallet.checkProofsStates === "function"
+  ) {
+    let states;
+    try {
+      states = await wallet.checkProofsStates(unselectedInputs);
+    } catch {
+      throw new OrderPaymentError(
+        502,
+        "Could not verify all change proofs in the Cashu token at the mint."
+      );
+    }
+    if (
+      !Array.isArray(states) ||
+      states.length !== unselectedInputs.length ||
+      states.some((s) => s?.state !== "UNSPENT")
+    ) {
+      throw new OrderPaymentError(
+        400,
+        "The Cashu token contains spent or invalid excess proofs."
+      );
+    }
+  }
+
   const encode = (proofs: typeof send) =>
     getEncodedToken({ mint: mintUrl, proofs, unit: "sat" });
   const changeAmount = sumProofAmounts(keep);

@@ -161,4 +161,44 @@ describe("safeSwap", () => {
       outputConfig
     );
   });
+
+  it("forces prepareSwapToSend + completeSwap and skips sendOffline when forceOnlineSwap is true", async () => {
+    const input = mkProof("ext-10", 10);
+    const wallet = {
+      sendOffline: jest.fn(),
+      send: jest.fn(),
+      prepareSwapToSend: jest.fn().mockResolvedValue({
+        amount: 10,
+        fees: 0,
+        keysetId: "ks",
+        inputs: [input],
+        keepOutputs: [],
+        sendOutputs: [],
+        unselectedProofs: [],
+      }),
+      completeSwap: jest.fn().mockResolvedValue({
+        keep: [],
+        send: [mkProof("fresh-10", 10)],
+      }),
+      checkProofsStates: jest.fn(),
+    } as any;
+
+    const out = await safeSwap(wallet, 10, [input], {
+      sendConfig: { includeFees: true },
+      forceOnlineSwap: true,
+      swapRetry: { maxAttempts: 1 },
+    });
+
+    expect(out.status).toBe("swapped");
+    expect(out.send.map((p) => p.secret)).toEqual(["fresh-10"]);
+    expect(wallet.prepareSwapToSend).toHaveBeenCalledWith(
+      10,
+      [input],
+      { includeFees: true },
+      undefined
+    );
+    expect(wallet.completeSwap).toHaveBeenCalledTimes(1);
+    expect(wallet.sendOffline).not.toHaveBeenCalled();
+    expect(wallet.send).not.toHaveBeenCalled();
+  });
 });

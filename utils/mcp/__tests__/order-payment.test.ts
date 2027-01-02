@@ -8,7 +8,9 @@ const prepareMintMock = jest.fn();
 const completeMintMock = jest.fn();
 const restoreMock = jest.fn();
 const getKeysetMock = jest.fn();
+const getKeysetsMock = jest.fn();
 const ensureKeysetKeysMock = jest.fn();
+const checkProofsStatesMock = jest.fn();
 const walletKeysetIdMock = jest.fn();
 const serializeOutputMock = jest.fn();
 const deserializeOutputMock = jest.fn();
@@ -25,8 +27,10 @@ jest.mock("@cashu/cashu-ts", () => ({
     prepareMint: (...args: unknown[]) => prepareMintMock(...args),
     completeMint: (...args: unknown[]) => completeMintMock(...args),
     getKeyset: (...args: unknown[]) => getKeysetMock(...args),
+    checkProofsStates: (...args: unknown[]) => checkProofsStatesMock(...args),
     keysetId: walletKeysetIdMock(),
     keyChain: {
+      getKeysets: (...args: unknown[]) => getKeysetsMock(...args),
       ensureKeysetKeys: (...args: unknown[]) => ensureKeysetKeysMock(...args),
     },
     mint: { restore: (...args: unknown[]) => restoreMock(...args) },
@@ -75,6 +79,8 @@ describe("swapCashuPayment", () => {
     jest.clearAllMocks();
     loadMintMock.mockResolvedValue(undefined);
     decodeTokenMock.mockReturnValue({ proofs: [proof(2, "in")] });
+    getKeysetsMock.mockReturnValue([{ id: "00abc", unit: "sat" }]);
+    checkProofsStatesMock.mockResolvedValue([]);
     getEncodedTokenMock.mockImplementation(
       ({ proofs }: { proofs: Array<{ secret: string }> }) =>
         `token:${proofs.map((p) => p.secret).join("+")}`
@@ -94,7 +100,7 @@ describe("swapCashuPayment", () => {
       expect.anything(),
       1,
       [proof(2, "in")],
-      { sendConfig: { includeFees: true } }
+      { sendConfig: { includeFees: true }, forceOnlineSwap: true }
     );
     expect(result).toEqual({
       sellerToken: "token:s",
@@ -103,6 +109,38 @@ describe("swapCashuPayment", () => {
       refundToken: "token:s+k",
       refundAmount: 2,
     });
+  });
+
+  it("rejects proofs from unknown or non-sat keysets before swapping", async () => {
+    decodeTokenMock.mockReturnValue({
+      proofs: [{ ...proof(2, "in"), id: "usd-keyset" }],
+    });
+
+    await expect(swapCashuPayment("cashuBin", MINT, 2)).rejects.toMatchObject({
+      name: "OrderPaymentError",
+      status: 400,
+    });
+    expect(safeSwapMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects tokens padded with spent excess proofs echoed in keep", async () => {
+    const validProof = proof(1, "in-valid");
+    const spentExcessProof = proof(500, "in-spent-pad");
+    decodeTokenMock.mockReturnValue({
+      proofs: [validProof, spentExcessProof],
+    });
+    safeSwapMock.mockResolvedValue({
+      status: "swapped",
+      send: [proof(1, "fresh-seller")],
+      keep: [spentExcessProof],
+    });
+    checkProofsStatesMock.mockResolvedValue([{ state: "SPENT" }]);
+
+    await expect(swapCashuPayment("cashuBin", MINT, 1)).rejects.toMatchObject({
+      name: "OrderPaymentError",
+      status: 400,
+    });
+    expect(checkProofsStatesMock).toHaveBeenCalledWith([spentExcessProof]);
   });
 
   it("returns no change token when nothing was kept", async () => {
